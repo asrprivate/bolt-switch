@@ -1,0 +1,3 @@
+bolt-switch
+*.o
+.DS_Store
