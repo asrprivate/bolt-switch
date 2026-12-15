@@ -879,6 +879,18 @@ static int control_options_plus(const char *action) {
             pclose(ufp);
         }
 
+        if (agent_pid < 0) {
+            FILE *afp = popen("pgrep -f '/MacOS/logioptionsplus_agent$' 2>/dev/null", "r");
+            if (afp) {
+                char aline[64];
+                if (fgets(aline, sizeof(aline), afp)) {
+                    agent_pid = atoi(aline);
+                    snprintf(state, sizeof(state), "unmanaged/lingering");
+                }
+                pclose(afp);
+            }
+        }
+
         if (agent_pid > 0) {
             printf("Logi Options+ agent (com.logi.cp-dev-mgr): RUNNING (pid %d, state=%s)\n",
                    agent_pid, state);
@@ -899,7 +911,26 @@ static int control_options_plus(const char *action) {
         int rc = run_cmd(bootout);
         char *const kill_ui[] = {"pkill", "-x", "logioptionsplus", NULL};
         run_cmd(kill_ui);
-        if (rc == 0) {
+
+        /* logioptionsplus_agent frequently hangs after SIGTERM; wait up to 2s, then SIGKILL */
+        char *const check_agent[] = {"pgrep", "-q", "-f", "/MacOS/logioptionsplus_agent$", NULL};
+        bool still_alive = false;
+        for (int i = 0; i < 20; i++) {
+            if (run_cmd(check_agent) != 0) {
+                still_alive = false;
+                break;
+            }
+            still_alive = true;
+            usleep(100000);
+        }
+        if (still_alive) {
+            printf("Agent hung on SIGTERM; sending SIGKILL...\n");
+            char *const kill9_agent[] = {"pkill", "-9", "-f", "/MacOS/logioptionsplus_agent$", NULL};
+            run_cmd(kill9_agent);
+            usleep(100000);
+        }
+
+        if (rc == 0 || still_alive) {
             printf("Logi Options+ stopped. Re-enable anytime with: bolt-switch --start-options\n");
             return 0;
         }
