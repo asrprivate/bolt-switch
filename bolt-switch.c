@@ -49,6 +49,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mach-o/dyld.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -56,6 +58,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -950,6 +953,7 @@ static void usage(const char *prog) {
             "  --start-options               Start Logi Options+ agent via launchctl\n"
             "  --restart-options             Restart Logi Options+ agent via launchctl\n"
             "  --status-options              Show whether Logi Options+ agent & UI are running\n"
+            "  --upgrade                     Download latest source from GitHub, compile, and upgrade\n"
             "  --verbose                     Verbose HID++ packet logging\n",
             prog);
 }
@@ -1088,6 +1092,195 @@ static int control_options_plus(const char *action) {
     return 1;
 }
 
+static bool copy_file_atomic(const char *src, const char *dst) {
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.new.%d", dst, (int)getpid());
+    int in_fd = open(src, O_RDONLY);
+    if (in_fd < 0) return false;
+    int out_fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (out_fd < 0) {
+        close(in_fd);
+        return false;
+    }
+    char buf[16384];
+    ssize_t n;
+    bool ok = true;
+    while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+            if (w < 0) { ok = false; break; }
+            off += w;
+        }
+        if (!ok) break;
+    }
+    if (n < 0) ok = false;
+    close(in_fd);
+    if (fchmod(out_fd, 0755) != 0) ok = false;
+    if (close(out_fd) != 0) ok = false;
+    if (!ok || rename(tmp, dst) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+static bool get_pid_argv(pid_t pid, char *buf, size_t buf_sz, char **out_argv, int max_args, int *out_argc) {
+    int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+    size_t sz = buf_sz;
+    if (sysctl(mib, 3, buf, &sz, NULL, 0) != 0 || sz < sizeof(int) + 2) return false;
+    int argc = 0;
+    memcpy(&argc, buf, sizeof(int));
+    if (argc <= 0 || argc >= max_args) return false;
+    char *p = buf + sizeof(int);
+    char *end = buf + sz;
+    /* Skip exec_path and trailing NUL padding */
+    while (p < end && *p != '\0') p++;
+    while (p < end && *p == '\0') p++;
+    int got = 0;
+    while (got < argc && p < end) {
+        out_argv[got++] = p;
+        while (p < end && *p != '\0') p++;
+        p++;
+    }
+    if (got != argc) return false;
+    out_argv[got] = NULL;
+    *out_argc = got;
+    return true;
+}
+
+static int self_upgrade(void) {
+    const char *src_url = "https://raw.githubusercontent.com/asrprivate/bolt-switch/main/bolt-switch.c";
+
+    char raw_exe[PATH_MAX], exe_path[PATH_MAX];
+    uint32_t exe_sz = (uint32_t)sizeof(raw_exe);
+    if (_NSGetExecutablePath(raw_exe, &exe_sz) != 0 || !realpath(raw_exe, exe_path)) {
+        fprintf(stderr, "Could not resolve current executable path.\n");
+        return 1;
+    }
+
+    char tmpdir[] = "/tmp/bolt-switch-upgrade.XXXXXX";
+    if (!mkdtemp(tmpdir)) {
+        perror("mkdtemp");
+        return 1;
+    }
+
+    char src_path[PATH_MAX], bin_path[PATH_MAX];
+    snprintf(src_path, sizeof(src_path), "%s/bolt-switch.c", tmpdir);
+    snprintf(bin_path, sizeof(bin_path), "%s/bolt-switch", tmpdir);
+
+    printf("Downloading latest bolt-switch.c from GitHub...\n");
+    char *const curl_cmd[] = {"curl", "-fsSL", (char *)src_url, "-o", src_path, NULL};
+    if (run_cmd(curl_cmd) != 0) {
+        fprintf(stderr, "Download failed (%s).\n", src_url);
+        unlink(src_path);
+        rmdir(tmpdir);
+        return 1;
+    }
+
+    /* Basic sanity check: ensure we downloaded C source, not an HTML error page */
+    FILE *sfp = fopen(src_path, "r");
+    char hdr[4] = {0};
+    bool looks_valid = false;
+    if (sfp) {
+        if (fread(hdr, 1, 2, sfp) == 2 && hdr[0] == '/' && hdr[1] == '*') {
+            looks_valid = true;
+        }
+        fclose(sfp);
+    }
+    if (!looks_valid) {
+        fprintf(stderr, "Downloaded file does not look like valid bolt-switch.c; aborting.\n");
+        unlink(src_path);
+        rmdir(tmpdir);
+        return 1;
+    }
+
+    printf("Compiling %s...\n", src_path);
+    char *const cc_cmd[] = {
+        "clang", "-O2", "-Wall", "-Wextra",
+        "-framework", "IOKit",
+        "-framework", "CoreFoundation",
+        "-framework", "CoreGraphics",
+        src_path, "-o", bin_path, NULL
+    };
+    if (run_cmd(cc_cmd) != 0) {
+        fprintf(stderr, "Compilation failed. Existing binary untouched.\n");
+        unlink(src_path);
+        unlink(bin_path);
+        rmdir(tmpdir);
+        return 1;
+    }
+
+    printf("Installing to %s...\n", exe_path);
+    if (!copy_file_atomic(bin_path, exe_path)) {
+        perror("install binary");
+        fprintf(stderr, "Failed to replace %s (try with sudo if installed in /usr/local/bin).\n", exe_path);
+        unlink(src_path);
+        unlink(bin_path);
+        rmdir(tmpdir);
+        return 1;
+    }
+
+    unlink(src_path);
+    unlink(bin_path);
+    rmdir(tmpdir);
+    printf("Upgraded %s successfully.\n", exe_path);
+
+    /* Restart LaunchAgent if loaded, otherwise restart running daemon with its previous flags */
+    char la_target[128];
+    snprintf(la_target, sizeof(la_target), "gui/%u/com.local.bolt-switch", (unsigned)getuid());
+    char la_check[256];
+    snprintf(la_check, sizeof(la_check), "launchctl print %s >/dev/null 2>&1", la_target);
+    if (system(la_check) == 0) {
+        char *const kick[] = {"launchctl", "kickstart", "-k", la_target, NULL};
+        if (run_cmd(kick) == 0) {
+            printf("Restarted LaunchAgent com.local.bolt-switch.\n");
+            return 0;
+        }
+    }
+
+    char lock_path[128];
+    snprintf(lock_path, sizeof(lock_path), "/tmp/bolt-switch-%u.lock", (unsigned)getuid());
+    int lfd = open(lock_path, O_RDONLY);
+    pid_t old_pid = 0;
+    if (lfd >= 0) {
+        char pidbuf[32] = {0};
+        ssize_t n = pread(lfd, pidbuf, sizeof(pidbuf) - 1, 0);
+        if (n > 0) old_pid = (pid_t)atoi(pidbuf);
+        close(lfd);
+    }
+
+    if (old_pid > 1 && old_pid != getpid() && kill(old_pid, 0) == 0) {
+        char argbuf[8192];
+        char *saved_argv[64];
+        int saved_argc = 0;
+        bool has_args = get_pid_argv(old_pid, argbuf, sizeof(argbuf), saved_argv, 63, &saved_argc);
+        bool was_daemon = false;
+        if (has_args) {
+            for (int i = 1; i < saved_argc; i++) {
+                if (strcmp(saved_argv[i], "-d") == 0 || strcmp(saved_argv[i], "--daemon") == 0) {
+                    was_daemon = true;
+                    break;
+                }
+            }
+        }
+        if (has_args && was_daemon) {
+            printf("Restarting running daemon (old pid %d)...\n", (int)old_pid);
+            kill(old_pid, SIGTERM);
+            for (int i = 0; i < 20; i++) {
+                if (kill(old_pid, 0) != 0) break;
+                usleep(100000);
+            }
+            saved_argv[0] = exe_path;
+            run_cmd(saved_argv);
+            return 0;
+        }
+        printf("Note: bolt-switch (pid %d) is still running; restart it to use the new binary.\n",
+               (int)old_pid);
+    }
+    return 0;
+}
+
 static int g_lock_fd = -1;
 
 static void write_lock_pid(void) {
@@ -1173,6 +1366,8 @@ int main(int argc, char **argv) {
             return control_options_plus("restart");
         } else if (strcmp(argv[i], "--status-options") == 0) {
             return control_options_plus("status");
+        } else if (strcmp(argv[i], "--upgrade") == 0) {
+            return self_upgrade();
         } else if (strcmp(argv[i], "--no-config") == 0) {
             g_no_config = true;
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {

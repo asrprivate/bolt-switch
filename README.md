@@ -96,9 +96,12 @@ After editing `~/.config/bolt-switch.conf`, reload the LaunchAgent:
 launchctl kickstart -k "gui/$(id -u)/com.local.bolt-switch"
 ```
 
-## Managing / Uninstalling
+## Managing / Upgrading / Uninstalling
 
 ```bash
+# Upgrade to the latest version from GitHub (downloads, compiles, replaces binary, restarts daemon):
+bolt-switch --upgrade
+
 # Watch logs:
 tail -f /tmp/bolt-switch.log
 
