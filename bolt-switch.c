@@ -55,6 +55,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -293,54 +294,118 @@ static void send_iroot_ping(BoltReceiver *r, uint8_t slot) {
     send_hidpp(r, HIDPP_LONG_ID, req, HIDPP_LONG_LEN);
 }
 
+static void get_slot_cache_path(char *out, size_t out_sz) {
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s/.config", home);
+        mkdir(dir, 0755);
+        snprintf(out, out_sz, "%s/.config/bolt-switch.slots", home);
+    } else {
+        snprintf(out, out_sz, "/tmp/bolt-switch-%u.slots", (unsigned)getuid());
+    }
+}
+
+static void save_slot_cache(const BoltReceiver *r) {
+    char path[PATH_MAX], tmp[PATH_MAX];
+    get_slot_cache_path(path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *fp = fopen(tmp, "w");
+    if (!fp) return;
+    for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
+        const BoltDevice *d = &r->slots[s];
+        if (!d->present || d->feat_1814 == 0) continue;
+        fprintf(fp, "%u %02x %u %u %s\n",
+                (unsigned)d->slot, (unsigned)d->feat_1814,
+                (unsigned)d->dev_type, (unsigned)d->nb_hosts,
+                d->name[0] ? d->name : "Device");
+    }
+    fclose(fp);
+    rename(tmp, path);
+}
+
+static void load_slot_cache(BoltReceiver *r) {
+    char path[PATH_MAX];
+    get_slot_cache_path(path, sizeof(path));
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned slot = 0, feat = 0, dtype = 255, nbh = 3;
+        char name[64] = {0};
+        if (sscanf(line, "%u %x %u %u %63[^\n]", &slot, &feat, &dtype, &nbh, name) >= 4) {
+            if (slot >= 1 && slot <= MAX_SLOTS && feat > 0 && feat < 0xFF && !r->slots[slot].present) {
+                BoltDevice *d = &r->slots[slot];
+                memset(d, 0, sizeof(*d));
+                d->present   = true;
+                d->active    = false;
+                d->slot      = (uint8_t)slot;
+                d->feat_1814 = (uint8_t)feat;
+                d->dev_type  = (uint8_t)dtype;
+                d->nb_hosts  = (uint8_t)nbh;
+                snprintf(d->name, sizeof(d->name), "%s", name[0] ? name : "Cached-Device");
+            }
+        }
+    }
+    fclose(fp);
+}
+
 static void probe_slot(BoltReceiver *r, uint8_t slot) {
-    BoltDevice *d = &r->slots[slot];
-    memset(d, 0, sizeof(*d));
-    d->slot = slot;
-    d->dev_type = 255;
+    BoltDevice tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.slot = slot;
+    tmp.dev_type = 255;
 
     uint8_t resp[HIDPP_LONG_LEN];
     /* 1. IRoot (0x0000) GetFeature(0x1814 ChangeHost) — 1500ms wake budget;
        offline/unpaired slots reply with 0x8F error in ~2ms so this adds zero delay for them. */
     uint8_t p1814[2] = {0x18, 0x14};
     if (!hidpp_request(r, slot, 0x00, 0x00, p1814, 2, resp, 1500)) {
+        /* Preserve any cached/previously known slot metadata; just mark inactive */
+        if (r->slots[slot].present) {
+            r->slots[slot].active = false;
+        }
         return;
     }
-    d->present   = true;
-    d->active    = true;
-    d->feat_1814 = resp[4];
+    tmp.present   = true;
+    tmp.active    = true;
+    tmp.feat_1814 = resp[4];
 
     /* 2. Feature 0x1814 GetHostInfo (func 0) */
-    if (d->feat_1814 != 0) {
-        if (hidpp_request(r, slot, d->feat_1814, 0x00, NULL, 0, resp, 600)) {
-            d->nb_hosts  = resp[4];
-            d->curr_host = resp[5];
+    if (tmp.feat_1814 != 0) {
+        if (hidpp_request(r, slot, tmp.feat_1814, 0x00, NULL, 0, resp, 600)) {
+            tmp.nb_hosts  = resp[4];
+            tmp.curr_host = resp[5];
         }
     }
 
     /* 3. IRoot GetFeature(0x0005 DeviceName) */
     uint8_t p0005[2] = {0x00, 0x05};
     if (hidpp_request(r, slot, 0x00, 0x00, p0005, 2, resp, 600) && resp[4] != 0) {
-        d->feat_0005 = resp[4];
-        if (hidpp_request(r, slot, d->feat_0005, 0x02, NULL, 0, resp, 600)) {
-            d->dev_type = resp[4];
+        tmp.feat_0005 = resp[4];
+        if (hidpp_request(r, slot, tmp.feat_0005, 0x02, NULL, 0, resp, 600)) {
+            tmp.dev_type = resp[4];
         }
-        if (hidpp_request(r, slot, d->feat_0005, 0x00, NULL, 0, resp, 600)) {
+        if (hidpp_request(r, slot, tmp.feat_0005, 0x00, NULL, 0, resp, 600)) {
             uint8_t name_len = resp[4];
-            if (name_len > sizeof(d->name) - 1) name_len = sizeof(d->name) - 1;
+            if (name_len > sizeof(tmp.name) - 1) name_len = sizeof(tmp.name) - 1;
             uint8_t off = 0;
             while (off < name_len) {
-                if (!hidpp_request(r, slot, d->feat_0005, 0x01, &off, 1, resp, 600)) break;
+                if (!hidpp_request(r, slot, tmp.feat_0005, 0x01, &off, 1, resp, 600)) break;
                 size_t chunk = (size_t)(HIDPP_LONG_LEN - 4);
                 if (off + chunk > name_len) chunk = name_len - off;
-                memcpy(d->name + off, &resp[4], chunk);
+                memcpy(tmp.name + off, &resp[4], chunk);
                 off += (uint8_t)chunk;
             }
-            d->name[name_len] = '\0';
+            tmp.name[name_len] = '\0';
         }
     }
-    if (d->name[0] == '\0') {
-        snprintf(d->name, sizeof(d->name), "Slot-%u", slot);
+    if (tmp.name[0] == '\0') {
+        snprintf(tmp.name, sizeof(tmp.name), "Slot-%u", slot);
+    }
+    r->slots[slot] = tmp;
+    if (tmp.feat_1814 != 0) {
+        save_slot_cache(r);
     }
 }
 
@@ -359,8 +424,9 @@ static void print_active_devices(const BoltReceiver *r) {
         const BoltDevice *d = &r->slots[s];
         if (!d->present) continue;
         found++;
-        printf("  slot %u: %-24s type=%-9s 0x1814=0x%02x host=%u/%u\n",
-               s, d->name, dev_type_str(d->dev_type), d->feat_1814, d->curr_host, d->nb_hosts);
+        printf("  slot %u: %-24s type=%-9s 0x1814=0x%02x host=%u/%u%s\n",
+               s, d->name, dev_type_str(d->dev_type), d->feat_1814, d->curr_host, d->nb_hosts,
+               d->active ? "" : " (cached/sleeping)");
     }
     if (found == 0) {
         printf("  (none currently awake/connected on this receiver)\n");
@@ -380,6 +446,7 @@ static void enable_receiver_notifications(BoltReceiver *r) {
 
 static void scan_all_slots(BoltReceiver *r) {
     if (!has_receiver(r)) return;
+    load_slot_cache(r);
     enable_receiver_notifications(r);
     for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
         probe_slot(r, s);
@@ -400,7 +467,7 @@ typedef struct {
 } PendingSwitch;
 
 static PendingSwitch g_retry[MAX_SLOTS + 1] = {0};
-static const int     k_retry_delays_ms[] = {40, 100, 180, 260, 360, 480, 620, 800, 1000, 1300, 1700, 2200};
+static const int     k_retry_delays_ms[] = {40, 100, 180, 260, 360, 480, 620, 800, 1000, 1300, 1700, 2200, 3000, 4000};
 #define NUM_RETRIES  ((int)(sizeof(k_retry_delays_ms) / sizeof(k_retry_delays_ms[0])))
 
 static void switch_devices(BoltReceiver *r, uint8_t target_host, uint8_t skip_slot, const char *reason) {
@@ -630,11 +697,13 @@ static void get_display_x_bounds(double *min_x, double *max_x) {
     *max_x = hi;
 }
 
-static uint64_t g_edge_enter_ms  = 0;
-static uint64_t g_last_switch_ms = 0;
-static uint64_t g_last_prewake_ms = 0;
-static double   g_prev_cursor_x  = -1e9;
-static bool     g_edge_armed     = true;
+static uint64_t g_edge_enter_ms        = 0;
+static uint64_t g_last_switch_ms       = 0;
+static uint64_t g_last_prewake_ms      = 0;
+static uint64_t g_last_key_wake_ms     = 0;
+static uint64_t g_last_missing_scan_ms = 0;
+static double   g_prev_cursor_x        = -1e9;
+static bool     g_edge_armed           = true;
 
 static void tick_cb(CFRunLoopTimerRef timer, void *info) {
     (void)timer;
@@ -701,6 +770,58 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
         }
     }
 
+    /* Key-activity fallbacks (handles keyboards that stayed radio-linked without
+       emitting 0x41 connect, or keyboards that were asleep at startup):
+       1. If switch_on_wake is armed and a key was just pressed on THIS Mac, kick
+          the now-awake keyboard over immediately.
+       2. If we have zero known non-pointer slots and a key was just pressed,
+          probe unknown slots so the keyboard is discovered immediately. */
+    if (has_receiver(r)) {
+        bool any_wake_armed = false;
+        bool has_non_pointer = false;
+        for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
+            BoltDevice *d = &r->slots[s];
+            if (g_retry[s].switch_on_wake && d->present && d->feat_1814 != 0) {
+                any_wake_armed = true;
+            }
+            if (d->present && d->feat_1814 != 0) {
+                bool is_ptr = (d->dev_type == 3 || d->dev_type == 4 || d->dev_type == 5);
+                if (!is_ptr) has_non_pointer = true;
+            }
+        }
+        if (any_wake_armed && (now - g_last_key_wake_ms) >= 500) {
+            CFTimeInterval k_idle = CGEventSourceSecondsSinceLastEventType(
+                kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
+            if (k_idle >= 0.0 && k_idle < 0.25) {
+                g_last_key_wake_ms = now;
+                for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
+                    BoltDevice *d = &r->slots[s];
+                    if (!g_retry[s].switch_on_wake || !d->present || d->feat_1814 == 0) continue;
+                    uint8_t th = g_retry[s].target_host;
+                    d->active = true;
+                    g_retry[s].switch_on_wake = false;
+                    g_retry[s].pending        = true;
+                    g_retry[s].attempt        = 0;
+                    g_retry[s].started_ms     = now;
+                    g_retry[s].next_retry_ms  = now + (uint64_t)k_retry_delays_ms[0];
+                    send_set_current_host(r, s, d->feat_1814, th);
+                    printf("[%llu] Wake-catch(key) -> slot %u (%s) SetCurrentHost(%u): sent\n",
+                           (unsigned long long)now, s, d->name, th);
+                    fflush(stdout);
+                }
+            }
+        } else if (!has_non_pointer && (now - g_last_missing_scan_ms) >= 5000) {
+            CFTimeInterval k_idle = CGEventSourceSecondsSinceLastEventType(
+                kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
+            if (k_idle >= 0.0 && k_idle < 0.5) {
+                g_last_missing_scan_ms = now;
+                for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
+                    if (!r->slots[s].present) g_rescan_mask |= (uint8_t)(1u << s);
+                }
+            }
+        }
+    }
+
     if (g_edge == 0 || g_target < 0 || !has_receiver(r)) return;
 
     /* Mouse-drag guard: never switch computers while left mouse button is held down */
@@ -744,7 +865,7 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
         g_last_prewake_ms = t;
         for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
             BoltDevice *d = &r->slots[s];
-            if (!d->present || !d->active || d->feat_1814 == 0) continue;
+            if (!d->present || d->feat_1814 == 0) continue;
             bool is_pointer = (d->dev_type == 3 || d->dev_type == 4 || d->dev_type == 5);
             if (!is_pointer) {
                 send_iroot_ping(r, s);
