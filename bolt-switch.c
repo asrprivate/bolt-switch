@@ -46,6 +46,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/hid/IOHIDManager.h>
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -53,6 +54,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -278,6 +280,19 @@ static bool send_set_current_host(BoltReceiver *r, uint8_t slot, uint8_t feat_18
     return send_hidpp(r, rid, req, rlen);
 }
 
+/* Harmless read-only IRoot.ping() used to pre-wake an idle BLE keyboard
+   as the cursor approaches the screen edge. */
+static void send_iroot_ping(BoltReceiver *r, uint8_t slot) {
+    uint8_t req[HIDPP_LONG_LEN];
+    memset(req, 0, sizeof(req));
+    req[0] = HIDPP_LONG_ID;
+    req[1] = slot;
+    req[2] = 0x00; /* IRoot */
+    req[3] = (uint8_t)((1 << 4) | SW_ID); /* Function 1 = Ping */
+    req[6] = 0xAA;
+    send_hidpp(r, HIDPP_LONG_ID, req, HIDPP_LONG_LEN);
+}
+
 static void probe_slot(BoltReceiver *r, uint8_t slot) {
     BoltDevice *d = &r->slots[slot];
     memset(d, 0, sizeof(*d));
@@ -373,22 +388,20 @@ static void scan_all_slots(BoltReceiver *r) {
 
 /* Pending non-blocking switch retries (stops immediately when 0x41 link_lost
    confirms the device actually switched away). If a deep-sleeping keyboard still
-   doesn't wake within 2s, switch_on_wake arms a 30s catch-up switch the instant
-   it wakes up (0x41 connect), automatically cancelled if any pointer returns here. */
+   doesn't wake within 2.2s, switch_on_wake stays armed indefinitely until either
+   the keyboard wakes (0x41 connect) or any pointer returns to this Mac. */
 typedef struct {
     bool     pending;
     bool     switch_on_wake;
     uint8_t  target_host;
     int      attempt;
     uint64_t started_ms;
-    uint64_t wake_expire_ms;
     uint64_t next_retry_ms;
 } PendingSwitch;
 
 static PendingSwitch g_retry[MAX_SLOTS + 1] = {0};
-static const int     k_retry_delays_ms[] = {40, 150, 350, 700, 1200, 2000};
+static const int     k_retry_delays_ms[] = {40, 100, 180, 260, 360, 480, 620, 800, 1000, 1300, 1700, 2200};
 #define NUM_RETRIES  ((int)(sizeof(k_retry_delays_ms) / sizeof(k_retry_delays_ms[0])))
-#define WAKE_CATCH_TTL_MS 30000ULL
 
 static void switch_devices(BoltReceiver *r, uint8_t target_host, uint8_t skip_slot, const char *reason) {
     if (!has_receiver(r)) return;
@@ -425,7 +438,6 @@ static void switch_devices(BoltReceiver *r, uint8_t target_host, uint8_t skip_sl
         g_retry[d->slot].target_host    = target_host;
         g_retry[d->slot].attempt        = 0;
         g_retry[d->slot].started_ms     = t;
-        g_retry[d->slot].wake_expire_ms = 0;
         g_retry[d->slot].next_retry_ms  = t + (uint64_t)k_retry_delays_ms[0];
         printf("[%llu] %s -> slot %u (%s, %s) SetCurrentHost(%u): %s\n",
                (unsigned long long)t, reason, d->slot, d->name,
@@ -502,14 +514,15 @@ static void input_report_cb(void *ctx, IOReturn result, void *sender,
                     /* Deep-sleeping keyboard just woke while pointer is on the other Mac! */
                     uint64_t t = now_ms();
                     uint8_t th = g_retry[slot].target_host;
-                    bool expired = (g_retry[slot].wake_expire_ms != 0 && t > g_retry[slot].wake_expire_ms);
                     g_retry[slot].switch_on_wake = false;
-                    if (!expired) {
-                        send_set_current_host(r, slot, r->slots[slot].feat_1814, th);
-                        printf("[%llu] Wake-catch -> slot %u (%s) SetCurrentHost(%u): sent\n",
-                               (unsigned long long)t, slot, r->slots[slot].name, th);
-                        fflush(stdout);
-                    }
+                    g_retry[slot].pending        = true;
+                    g_retry[slot].attempt        = 0;
+                    g_retry[slot].started_ms     = t;
+                    g_retry[slot].next_retry_ms  = t + (uint64_t)k_retry_delays_ms[0];
+                    send_set_current_host(r, slot, r->slots[slot].feat_1814, th);
+                    printf("[%llu] Wake-catch -> slot %u (%s) SetCurrentHost(%u): sent\n",
+                           (unsigned long long)t, slot, r->slots[slot].name, th);
+                    fflush(stdout);
                 }
             }
         } else {
@@ -619,6 +632,8 @@ static void get_display_x_bounds(double *min_x, double *max_x) {
 
 static uint64_t g_edge_enter_ms  = 0;
 static uint64_t g_last_switch_ms = 0;
+static uint64_t g_last_prewake_ms = 0;
+static double   g_prev_cursor_x  = -1e9;
 static bool     g_edge_armed     = true;
 
 static void tick_cb(CFRunLoopTimerRef timer, void *info) {
@@ -672,12 +687,11 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
             if (g_retry[s].attempt >= NUM_RETRIES) {
                 g_retry[s].pending = false;
                 /* If a non-pointer (e.g. deep-sleeping keyboard) still didn't disconnect,
-                   arm wake-catch for 30s so the first keypress sends it over immediately. */
+                   arm wake-catch indefinitely (cancelled automatically when pointer returns). */
                 bool is_pointer = (d->dev_type == 3 || d->dev_type == 4 || d->dev_type == 5);
                 if (!is_pointer && d->active) {
                     g_retry[s].switch_on_wake = true;
-                    g_retry[s].wake_expire_ms = now + WAKE_CATCH_TTL_MS;
-                    printf("[%llu] WARN: slot %u (%s) did not disconnect after %d retries (sleeping?); armed wake-catch (30s)\n",
+                    printf("[%llu] WARN: slot %u (%s) did not disconnect after %d retries (sleeping?); armed wake-catch\n",
                            (unsigned long long)now, s, d->name, NUM_RETRIES);
                     fflush(stdout);
                 }
@@ -711,6 +725,38 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
     }
 
     uint64_t t = now_ms();
+
+    /* Edge-approach pre-wake: when the cursor moves into the last 250px toward
+       the switch edge, send a read-only IRoot ping to idle keyboards so their
+       BLE radio wakes before the cursor actually hits the edge. */
+    bool approaching = false;
+    if (g_prev_cursor_x > -1e8 && g_edge_armed && ctrl_ok && !at_edge) {
+        if (g_edge < 0) {
+            approaching = (pt.x <= min_x + 250.0 && pt.x < g_prev_cursor_x - 1.0);
+        } else {
+            approaching = (pt.x >= max_x - 250.0 && pt.x > g_prev_cursor_x + 1.0);
+        }
+    }
+    g_prev_cursor_x = pt.x;
+
+    if (approaching && (t - g_last_prewake_ms) >= 2000 &&
+        (int)(t - g_last_switch_ms) >= g_cool_ms) {
+        g_last_prewake_ms = t;
+        for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
+            BoltDevice *d = &r->slots[s];
+            if (!d->present || !d->active || d->feat_1814 == 0) continue;
+            bool is_pointer = (d->dev_type == 3 || d->dev_type == 4 || d->dev_type == 5);
+            if (!is_pointer) {
+                send_iroot_ping(r, s);
+                if (g_verbose) {
+                    printf("[%llu] Pre-wake ping -> slot %u (%s)\n",
+                           (unsigned long long)t, s, d->name);
+                    fflush(stdout);
+                }
+            }
+        }
+    }
+
     if (at_edge && ctrl_ok) {
         if (!g_edge_armed) return;
         if (g_edge_enter_ms == 0) {
@@ -890,6 +936,48 @@ static int control_options_plus(const char *action) {
     return 1;
 }
 
+static int g_lock_fd = -1;
+
+static void write_lock_pid(void) {
+    if (g_lock_fd < 0) return;
+    char pidbuf[32];
+    int n = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
+    if (n > 0) {
+        if (ftruncate(g_lock_fd, 0) == 0) {
+            (void)pwrite(g_lock_fd, pidbuf, (size_t)n, 0);
+        }
+    }
+}
+
+static bool acquire_instance_lock(void) {
+    char lock_path[128];
+    snprintf(lock_path, sizeof(lock_path), "/tmp/bolt-switch-%u.lock", (unsigned)getuid());
+    int fd = open(lock_path, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) {
+        perror("open lockfile");
+        return true; /* non-fatal fallback */
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+            char pidbuf[32] = {0};
+            ssize_t n = pread(fd, pidbuf, sizeof(pidbuf) - 1, 0);
+            int other_pid = (n > 0) ? atoi(pidbuf) : 0;
+            if (other_pid > 0) {
+                fprintf(stderr, "bolt-switch is already running (pid %d); exiting.\n", other_pid);
+            } else {
+                fprintf(stderr, "bolt-switch is already running; exiting.\n");
+            }
+            close(fd);
+            return false;
+        }
+        close(fd);
+        return true;
+    }
+    g_lock_fd = fd;
+    write_lock_pid();
+    return true;
+}
+
 static bool daemonize_early(const char *log_path) {
     /* Must fork BEFORE initializing CoreFoundation/IOKit/CoreGraphics (Mach ports are not fork-safe). */
     pid_t pid = fork();
@@ -989,8 +1077,16 @@ int main(int argc, char **argv) {
         usage(argv[0]);
         return 1;
     }
+    if (!g_probe && g_switch_to < 0) {
+        if (!acquire_instance_lock()) {
+            return 1;
+        }
+    }
     if (g_daemon && !daemonize_early(g_log_path)) {
         return 1;
+    }
+    if (!g_probe && g_switch_to < 0) {
+        write_lock_pid();
     }
 
     IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
