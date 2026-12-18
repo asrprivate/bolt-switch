@@ -61,6 +61,7 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOGI_VID        0x046d
@@ -129,6 +130,20 @@ static uint64_t now_ms(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
+}
+
+/* Monotonic clock in ms (>= 1 so 0 is strictly reserved for "never") */
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL) + 1ULL;
+    }
+    return now_ms();
+}
+
+static bool elapsed_ms(uint64_t now, uint64_t since, uint64_t req_ms) {
+    if (since == 0) return true;
+    return (now >= since) && ((now - since) >= req_ms);
 }
 
 static const char *dev_type_str(uint8_t t) {
@@ -220,8 +235,18 @@ static bool send_hidpp(BoltReceiver *r, uint8_t report_id, const uint8_t *buf, C
         : (r->dev_short ? r->dev_short : r->dev_long);
     if (!target) return false;
     IOReturn ret = IOHIDDeviceSetReport(target, kIOHIDReportTypeOutput, report_id, buf, len);
-    if (ret != kIOReturnSuccess && g_verbose) {
-        fprintf(stderr, "[warn] SetReport(0x%02x, len=%ld) failed: 0x%x\n", report_id, (long)len, ret);
+    if (ret != kIOReturnSuccess) {
+        static uint64_t last_warn_ms = 0;
+        static IOReturn last_warn_ret = kIOReturnSuccess;
+        uint64_t now = mono_ms();
+        if (g_verbose || ret != last_warn_ret || elapsed_ms(now, last_warn_ms, 10000ULL)) {
+            last_warn_ms = now;
+            last_warn_ret = ret;
+            fprintf(stderr, "[warn] SetReport(0x%02x, len=%ld) failed: 0x%x%s\n",
+                    report_id, (long)len, ret,
+                    (ret == kIOReturnNotPermitted) ? " (grant Input Monitoring in System Settings)" : "");
+            fflush(stderr);
+        }
     }
     return ret == kIOReturnSuccess;
 }
@@ -259,8 +284,8 @@ static bool hidpp_request(BoltReceiver *r, uint8_t slot, uint8_t feat_idx, uint8
         return false;
     }
 
-    uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
-    while (!g_wait.got && now_ms() < deadline) {
+    uint64_t deadline = mono_ms() + (uint64_t)timeout_ms;
+    while (!g_wait.got && mono_ms() < deadline) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
     }
     g_wait.waiting = false;
@@ -498,7 +523,8 @@ static void switch_devices(BoltReceiver *r, uint8_t target_host, uint8_t skip_sl
     /* Pass 1: fire SetCurrentHost to ALL devices back-to-back with 0ms gap, and
        arm non-blocking retries at +40/+150/+350/+700ms in case a sleeping Bolt
        keyboard/mouse misses the initial frame during its low-power poll window. */
-    uint64_t t = now_ms();
+    uint64_t t_mono = mono_ms();
+    uint64_t t_log  = now_ms();
     for (int i = 0; i < count; i++) {
         BoltDevice *d = &r->slots[order[i]];
         d->active = true;
@@ -507,17 +533,17 @@ static void switch_devices(BoltReceiver *r, uint8_t target_host, uint8_t skip_sl
         g_retry[d->slot].switch_on_wake = false;
         g_retry[d->slot].target_host    = target_host;
         g_retry[d->slot].attempt        = 0;
-        g_retry[d->slot].started_ms     = t;
-        g_retry[d->slot].next_retry_ms  = t + (uint64_t)k_retry_delays_ms[0];
+        g_retry[d->slot].started_ms     = t_mono;
+        g_retry[d->slot].next_retry_ms  = t_mono + (uint64_t)k_retry_delays_ms[0];
         printf("[%llu] %s -> slot %u (%s, %s) SetCurrentHost(%u): %s\n",
-               (unsigned long long)t, reason, d->slot, d->name,
+               (unsigned long long)t_log, reason, d->slot, d->name,
                dev_type_str(d->dev_type), target_host, ok ? "sent" : "FAILED");
     }
     if (count > 0) {
         fflush(stdout);
-    } else if (g_verbose) {
+    } else {
         printf("[%llu] %s -> no eligible 0x1814 devices to switch\n",
-               (unsigned long long)t, reason);
+               (unsigned long long)t_log, reason);
         fflush(stdout);
     }
 }
@@ -582,23 +608,26 @@ static void input_report_cb(void *ctx, IOReturn result, void *sender,
                     }
                 } else if (g_retry[slot].switch_on_wake) {
                     /* Deep-sleeping keyboard just woke while pointer is on the other Mac! */
-                    uint64_t t = now_ms();
+                    uint64_t t_mono = mono_ms();
+                    uint64_t t_log  = now_ms();
                     uint8_t th = g_retry[slot].target_host;
                     g_retry[slot].switch_on_wake = false;
                     g_retry[slot].pending        = true;
                     g_retry[slot].attempt        = 0;
-                    g_retry[slot].started_ms     = t;
-                    g_retry[slot].next_retry_ms  = t + (uint64_t)k_retry_delays_ms[0];
+                    g_retry[slot].started_ms     = t_mono;
+                    g_retry[slot].next_retry_ms  = t_mono + (uint64_t)k_retry_delays_ms[0];
                     send_set_current_host(r, slot, r->slots[slot].feat_1814, th);
                     printf("[%llu] Wake-catch -> slot %u (%s) SetCurrentHost(%u): sent\n",
-                           (unsigned long long)t, slot, r->slots[slot].name, th);
+                           (unsigned long long)t_log, slot, r->slots[slot].name, th);
                     fflush(stdout);
                 }
             }
         } else {
             r->slots[slot].active = false;
             if (g_retry[slot].pending) {
-                uint64_t elapsed = now_ms() - g_retry[slot].started_ms;
+                uint64_t t_mono = mono_ms();
+                uint64_t elapsed = (t_mono >= g_retry[slot].started_ms)
+                    ? (t_mono - g_retry[slot].started_ms) : 0ULL;
                 printf("[%llu] Confirmed switch: slot %u (%s) disconnected (retries=%d, %llums)\n",
                        (unsigned long long)now_ms(), slot, r->slots[slot].name,
                        g_retry[slot].attempt, (unsigned long long)elapsed);
@@ -700,13 +729,68 @@ static void get_display_x_bounds(double *min_x, double *max_x) {
     *max_x = hi;
 }
 
-static uint64_t g_edge_enter_ms        = 0;
-static uint64_t g_last_switch_ms       = 0;
-static uint64_t g_last_prewake_ms      = 0;
-static uint64_t g_last_key_wake_ms     = 0;
-static uint64_t g_last_missing_scan_ms = 0;
-static double   g_prev_cursor_x        = -1e9;
-static bool     g_edge_armed           = true;
+typedef struct {
+    uint64_t edge_enter_ms;
+    uint64_t last_switch_ms;
+    uint64_t last_prewake_ms;
+    double   prev_cursor_x;
+    bool     edge_armed;
+} EdgeState;
+
+static EdgeState g_edge_state = {0, 0, 0, -1e9, true};
+static uint64_t  g_last_key_wake_ms     = 0;
+static uint64_t  g_last_missing_scan_ms = 0;
+
+/* Pure edge-trigger & pre-wake state machine step (64-bit monotonic timestamps).
+   Returns true when an edge switch should fire. */
+static bool edge_step(EdgeState *es, int edge, int dwell_ms, int cool_ms,
+                      bool ctrl_ok, double cursor_x, double min_x, double max_x,
+                      uint64_t t_mono, bool *out_prewake) {
+    if (out_prewake) *out_prewake = false;
+    if (edge == 0) return false;
+
+    uint64_t dwell_req = (dwell_ms > 0) ? (uint64_t)dwell_ms : 0ULL;
+    uint64_t cool_req  = (cool_ms  > 0) ? (uint64_t)cool_ms  : 0ULL;
+    bool at_edge = (edge < 0) ? (cursor_x <= min_x + 1.0) : (cursor_x >= max_x - 2.0);
+    bool cool_ok = elapsed_ms(t_mono, es->last_switch_ms, cool_req);
+
+    /* Edge-approach pre-wake: when the cursor moves into the last 250px toward
+       the switch edge, signal a read-only IRoot ping to idle keyboards so their
+       BLE radio wakes before the cursor actually hits the edge. */
+    bool approaching = false;
+    if (es->prev_cursor_x > -1e8 && es->edge_armed && ctrl_ok && !at_edge) {
+        if (edge < 0) {
+            approaching = (cursor_x <= min_x + 250.0 && cursor_x < es->prev_cursor_x - 1.0);
+        } else {
+            approaching = (cursor_x >= max_x - 250.0 && cursor_x > es->prev_cursor_x + 1.0);
+        }
+    }
+    es->prev_cursor_x = cursor_x;
+
+    if (approaching && elapsed_ms(t_mono, es->last_prewake_ms, 2000ULL) && cool_ok) {
+        es->last_prewake_ms = t_mono;
+        if (out_prewake) *out_prewake = true;
+    }
+
+    if (at_edge && ctrl_ok) {
+        if (!es->edge_armed) return false;
+        if (es->edge_enter_ms == 0) {
+            es->edge_enter_ms = t_mono;
+        }
+        bool dwell_ok = (t_mono >= es->edge_enter_ms) &&
+                        ((t_mono - es->edge_enter_ms) >= dwell_req);
+        if (dwell_ok && cool_ok) {
+            es->last_switch_ms = t_mono;
+            es->edge_enter_ms  = 0;
+            es->edge_armed     = false;
+            return true;
+        }
+    } else {
+        es->edge_enter_ms = 0;
+        if (!at_edge) es->edge_armed = true;
+    }
+    return false;
+}
 
 static void tick_cb(CFRunLoopTimerRef timer, void *info) {
     (void)timer;
@@ -739,7 +823,7 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
     }
 
     /* Handle non-blocking wake retries for any device still connected after SetCurrentHost */
-    uint64_t now = now_ms();
+    uint64_t now = mono_ms();
     for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
         if (!g_retry[s].pending) continue;
         BoltDevice *d = &r->slots[s];
@@ -751,7 +835,7 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
             send_set_current_host(r, s, d->feat_1814, g_retry[s].target_host);
             if (g_verbose) {
                 printf("[%llu] Retry #%d -> slot %u (%s) SetCurrentHost(%u)\n",
-                       (unsigned long long)now, g_retry[s].attempt + 1, s, d->name,
+                       (unsigned long long)now_ms(), g_retry[s].attempt + 1, s, d->name,
                        g_retry[s].target_host);
                 fflush(stdout);
             }
@@ -764,7 +848,7 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
                 if (!is_pointer && d->active) {
                     g_retry[s].switch_on_wake = true;
                     printf("[%llu] WARN: slot %u (%s) did not disconnect after %d retries (sleeping?); armed wake-catch\n",
-                           (unsigned long long)now, s, d->name, NUM_RETRIES);
+                           (unsigned long long)now_ms(), s, d->name, NUM_RETRIES);
                     fflush(stdout);
                 }
             } else {
@@ -792,11 +876,12 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
                 if (!is_ptr) has_non_pointer = true;
             }
         }
-        if (any_wake_armed && (now - g_last_key_wake_ms) >= 500) {
+        if (any_wake_armed && elapsed_ms(now, g_last_key_wake_ms, 500ULL)) {
             CFTimeInterval k_idle = CGEventSourceSecondsSinceLastEventType(
                 kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
             if (k_idle >= 0.0 && k_idle < 0.25) {
                 g_last_key_wake_ms = now;
+                uint64_t t_log = now_ms();
                 for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
                     BoltDevice *d = &r->slots[s];
                     if (!g_retry[s].switch_on_wake || !d->present || d->feat_1814 == 0) continue;
@@ -809,11 +894,11 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
                     g_retry[s].next_retry_ms  = now + (uint64_t)k_retry_delays_ms[0];
                     send_set_current_host(r, s, d->feat_1814, th);
                     printf("[%llu] Wake-catch(key) -> slot %u (%s) SetCurrentHost(%u): sent\n",
-                           (unsigned long long)now, s, d->name, th);
+                           (unsigned long long)t_log, s, d->name, th);
                     fflush(stdout);
                 }
             }
-        } else if (!has_non_pointer && (now - g_last_missing_scan_ms) >= 5000) {
+        } else if (!has_non_pointer && elapsed_ms(now, g_last_missing_scan_ms, 5000ULL)) {
             CFTimeInterval k_idle = CGEventSourceSecondsSinceLastEventType(
                 kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
             if (k_idle >= 0.0 && k_idle < 0.5) {
@@ -829,7 +914,7 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
 
     /* Mouse-drag guard: never switch computers while left mouse button is held down */
     if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft)) {
-        g_edge_enter_ms = 0;
+        g_edge_state.edge_enter_ms = 0;
         return;
     }
 
@@ -841,31 +926,18 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
     double min_x = 0, max_x = 0;
     get_display_x_bounds(&min_x, &max_x);
 
-    bool at_edge = (g_edge < 0) ? (pt.x <= min_x + 1.0) : (pt.x >= max_x - 2.0);
     bool ctrl_ok = true;
     if (g_req_ctrl) {
         CGEventFlags flags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
         ctrl_ok = (flags & kCGEventFlagMaskControl) != 0;
     }
 
-    uint64_t t = now_ms();
+    bool do_prewake = false;
+    bool do_switch = edge_step(&g_edge_state, g_edge, g_dwell_ms, g_cool_ms,
+                               ctrl_ok, pt.x, min_x, max_x, mono_ms(), &do_prewake);
 
-    /* Edge-approach pre-wake: when the cursor moves into the last 250px toward
-       the switch edge, send a read-only IRoot ping to idle keyboards so their
-       BLE radio wakes before the cursor actually hits the edge. */
-    bool approaching = false;
-    if (g_prev_cursor_x > -1e8 && g_edge_armed && ctrl_ok && !at_edge) {
-        if (g_edge < 0) {
-            approaching = (pt.x <= min_x + 250.0 && pt.x < g_prev_cursor_x - 1.0);
-        } else {
-            approaching = (pt.x >= max_x - 250.0 && pt.x > g_prev_cursor_x + 1.0);
-        }
-    }
-    g_prev_cursor_x = pt.x;
-
-    if (approaching && (t - g_last_prewake_ms) >= 2000 &&
-        (int)(t - g_last_switch_ms) >= g_cool_ms) {
-        g_last_prewake_ms = t;
+    if (do_prewake) {
+        uint64_t t_log = now_ms();
         for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
             BoltDevice *d = &r->slots[s];
             if (!d->present || d->feat_1814 == 0) continue;
@@ -874,31 +946,19 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
                 send_iroot_ping(r, s);
                 if (g_verbose) {
                     printf("[%llu] Pre-wake ping -> slot %u (%s)\n",
-                           (unsigned long long)t, s, d->name);
+                           (unsigned long long)t_log, s, d->name);
                     fflush(stdout);
                 }
             }
         }
     }
 
-    if (at_edge && ctrl_ok) {
-        if (!g_edge_armed) return;
-        if (g_edge_enter_ms == 0) {
-            g_edge_enter_ms = t;
-        } else if ((int)(t - g_edge_enter_ms) >= g_dwell_ms &&
-                   (int)(t - g_last_switch_ms) >= g_cool_ms) {
-            g_last_switch_ms = t;
-            g_edge_enter_ms  = 0;
-            g_edge_armed     = false;
-            /* Nudge cursor 24px away from edge so returning doesn't immediately re-trigger */
-            CGPoint nudge = pt;
-            nudge.x = (g_edge < 0) ? (min_x + 24.0) : (max_x - 24.0);
-            CGWarpMouseCursorPosition(nudge);
-            switch_devices(r, (uint8_t)g_target, 0, g_edge < 0 ? "Edge(left)" : "Edge(right)");
-        }
-    } else {
-        g_edge_enter_ms = 0;
-        if (!at_edge) g_edge_armed = true;
+    if (do_switch) {
+        /* Nudge cursor 24px away from edge so returning doesn't immediately re-trigger */
+        CGPoint nudge = pt;
+        nudge.x = (g_edge < 0) ? (min_x + 24.0) : (max_x - 24.0);
+        CGWarpMouseCursorPosition(nudge);
+        switch_devices(r, (uint8_t)g_target, 0, g_edge < 0 ? "Edge(left)" : "Edge(right)");
     }
 }
 
@@ -927,8 +987,8 @@ static bool init_hid_manager(IOHIDManagerRef mgr) {
         return false;
     }
 
-    /* Pump RunLoop briefly so initial device_matched_cb fires synchronously */
-    for (int i = 0; i < 10 && !has_receiver(&g_recv); i++) {
+    /* Pump RunLoop briefly so initial device_matched_cb fires for all matching interfaces */
+    for (int i = 0; i < 10 && !(g_recv.dev_long && g_recv.dev_short); i++) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
     }
     return true;
@@ -1410,6 +1470,9 @@ int main(int argc, char **argv) {
             else { fprintf(stderr, "Invalid --edge: %s\n", e); return 1; }
         } else { usage(argv[0]); return 1; }
     }
+
+    if (g_dwell_ms < 0) g_dwell_ms = 0;
+    if (g_cool_ms  < 0) g_cool_ms  = 0;
 
     if (g_edge != 0 && (g_target < 0 || g_target > 2)) {
         fprintf(stderr, "--edge requires --target <0|1|2>\n");
