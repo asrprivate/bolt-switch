@@ -1413,19 +1413,14 @@ static bool daemonize_early(const char *log_path) {
 }
 
 int main(int argc, char **argv) {
-    /* Pre-scan for --config / --no-config / --help / Options+ control commands */
+    const char *options_action = NULL;
+    bool has_cli_action = false;
+
+    /* Pre-scan for --config / --no-config / --help / --upgrade */
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
-        } else if (strcmp(argv[i], "--stop-options") == 0) {
-            return control_options_plus("stop");
-        } else if (strcmp(argv[i], "--start-options") == 0) {
-            return control_options_plus("start");
-        } else if (strcmp(argv[i], "--restart-options") == 0) {
-            return control_options_plus("restart");
-        } else if (strcmp(argv[i], "--status-options") == 0) {
-            return control_options_plus("status");
         } else if (strcmp(argv[i], "--upgrade") == 0) {
             return self_upgrade();
         } else if (strcmp(argv[i], "--no-config") == 0) {
@@ -1452,13 +1447,17 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--no-config") == 0) continue;
         else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) { i++; continue; }
-        else if (strcmp(argv[i], "--probe") == 0) g_probe = true;
-        else if (strcmp(argv[i], "--follow") == 0) g_follow = true;
+        else if (strcmp(argv[i], "--stop-options") == 0) options_action = "stop";
+        else if (strcmp(argv[i], "--start-options") == 0) options_action = "start";
+        else if (strcmp(argv[i], "--restart-options") == 0) options_action = "restart";
+        else if (strcmp(argv[i], "--status-options") == 0) options_action = "status";
+        else if (strcmp(argv[i], "--probe") == 0) { g_probe = true; has_cli_action = true; }
+        else if (strcmp(argv[i], "--follow") == 0) { g_follow = true; has_cli_action = true; }
         else if (strcmp(argv[i], "--verbose") == 0) g_verbose = true;
         else if (strcmp(argv[i], "--ctrl") == 0) g_req_ctrl = true;
-        else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--daemon") == 0) g_daemon = true;
+        else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--daemon") == 0) { g_daemon = true; has_cli_action = true; }
         else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) g_log_path = argv[++i];
-        else if (strcmp(argv[i], "--switch") == 0 && i + 1 < argc) g_switch_to = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--switch") == 0 && i + 1 < argc) { g_switch_to = atoi(argv[++i]); has_cli_action = true; }
         else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) g_target = atoi(argv[++i]);
         else if (strcmp(argv[i], "--dwell") == 0 && i + 1 < argc) g_dwell_ms = atoi(argv[++i]);
         else if (strcmp(argv[i], "--cooldown") == 0 && i + 1 < argc) g_cool_ms = atoi(argv[++i]);
@@ -1468,7 +1467,12 @@ int main(int argc, char **argv) {
             else if (strcmp(e, "right") == 0) g_edge = 1;
             else if (strcmp(e, "none") == 0 || strcmp(e, "off") == 0) g_edge = 0;
             else { fprintf(stderr, "Invalid --edge: %s\n", e); return 1; }
+            has_cli_action = true;
         } else { usage(argv[0]); return 1; }
+    }
+
+    if (options_action && !has_cli_action) {
+        return control_options_plus(options_action);
     }
 
     if (g_dwell_ms < 0) g_dwell_ms = 0;
@@ -1490,6 +1494,12 @@ int main(int argc, char **argv) {
     if (!g_probe && g_switch_to < 0) {
         if (!acquire_instance_lock()) {
             return 1;
+        }
+    }
+    if (options_action) {
+        int orc = control_options_plus(options_action);
+        if (orc != 0 && strcmp(options_action, "status") != 0) {
+            return orc;
         }
     }
     if (g_daemon && !daemonize_early(g_log_path)) {
