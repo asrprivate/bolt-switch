@@ -481,22 +481,239 @@ static void scan_all_slots(BoltReceiver *r) {
     }
 }
 
+#ifdef BOLT_SWITCH_TEST
+static bool test_send_set_current_host(BoltReceiver *r, uint8_t slot, uint8_t feat_1814, uint8_t target_host);
+#define SEND_SET_CURRENT_HOST(r, s, f, h) test_send_set_current_host((r), (s), (f), (h))
+#else
+#define SEND_SET_CURRENT_HOST(r, s, f, h) send_set_current_host((r), (s), (f), (h))
+#endif
+
+static bool is_pointer_device(const BoltDevice *d) {
+    return d->dev_type == 3 || d->dev_type == 4 || d->dev_type == 5;
+}
+
+static bool pointer_is_away(const BoltReceiver *r) {
+    bool has_pointer = false;
+    for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
+        const BoltDevice *d = &r->slots[s];
+        if (!d->present || d->feat_1814 == 0 || !is_pointer_device(d)) continue;
+        has_pointer = true;
+        if (d->active) return false;
+    }
+    return has_pointer;
+}
+
 /* Pending non-blocking switch retries (stops immediately when 0x41 link_lost
    confirms the device actually switched away). If a deep-sleeping keyboard still
-   doesn't wake within 2.2s, switch_on_wake stays armed indefinitely until either
-   the keyboard wakes (0x41 connect) or any pointer returns to this Mac. */
+   doesn't wake within 4.0s, switch_on_wake stays armed indefinitely until either
+   the keyboard wakes (0x41 connect) or any pointer returns to this Mac.
+   On 0x41 wake-catch, we wait WAKE_SETTLE_MS before sending SetCurrentHost so
+   the BLE wake-up/encryption handshake settles (and any simultaneous pointer
+   return cancels it), and arm a BOUNCE_GUARD_MS post-disconnect window to catch
+   transient link drops or keyboards that bounce back while the pointer is away. */
+#define WAKE_SETTLE_MS     150ULL
+#define BOUNCE_GUARD_MS    5000ULL
+#define KEY_GUARD_DELAY_MS 400ULL
+#define MAX_BOUNCE_RETRIES 3
+
 typedef struct {
     bool     pending;
     bool     switch_on_wake;
+    bool     wait_settle;
     uint8_t  target_host;
     int      attempt;
+    int      bounce_count;
     uint64_t started_ms;
     uint64_t next_retry_ms;
+    uint64_t guard_armed_ms;
+    uint64_t guard_until_ms;
 } PendingSwitch;
 
 static PendingSwitch g_retry[MAX_SLOTS + 1] = {0};
-static const int     k_retry_delays_ms[] = {40, 100, 180, 260, 360, 480, 620, 800, 1000, 1300, 1700, 2200, 3000, 4000};
+static const int     k_retry_delays_ms[] = {25, 60, 110, 170, 250, 350, 480, 620, 800, 1000, 1300, 1700, 2200, 3000, 4000};
 #define NUM_RETRIES  ((int)(sizeof(k_retry_delays_ms) / sizeof(k_retry_delays_ms[0])))
+
+static void clear_wake_and_guard(PendingSwitch *ps) {
+    ps->switch_on_wake = false;
+    ps->guard_armed_ms = 0;
+    ps->guard_until_ms = 0;
+    ps->bounce_count   = 0;
+    if (ps->wait_settle) {
+        ps->pending     = false;
+        ps->wait_settle = false;
+    }
+}
+
+static void handle_link_event(BoltReceiver *r, uint8_t slot, uint8_t flags,
+                              uint64_t t_mono, uint64_t t_log) {
+    bool link_lost = (flags & 0x40) != 0;
+    if (!link_lost) {
+        if (!r->slots[slot].present || r->slots[slot].feat_1814 == 0) {
+            g_rescan_mask |= (uint8_t)(1u << slot);
+            return;
+        }
+        r->slots[slot].active = true;
+        if (is_pointer_device(&r->slots[slot])) {
+            /* Pointer returned to this Mac — cancel any deferred wake-switch or bounce guard */
+            for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
+                clear_wake_and_guard(&g_retry[s]);
+            }
+            return;
+        }
+        bool in_bounce_guard = (g_retry[slot].guard_until_ms != 0 &&
+                                t_mono < g_retry[slot].guard_until_ms &&
+                                pointer_is_away(r) &&
+                                g_retry[slot].bounce_count < MAX_BOUNCE_RETRIES);
+        if (g_retry[slot].switch_on_wake || in_bounce_guard) {
+            bool is_bounce = !g_retry[slot].switch_on_wake;
+            uint8_t th = g_retry[slot].target_host;
+            g_retry[slot].switch_on_wake = false;
+            g_retry[slot].guard_armed_ms = 0;
+            g_retry[slot].guard_until_ms = 0;
+            g_retry[slot].pending        = true;
+            g_retry[slot].wait_settle    = true;
+            g_retry[slot].attempt        = 0;
+            if (is_bounce) g_retry[slot].bounce_count++;
+            g_retry[slot].started_ms     = t_mono;
+            g_retry[slot].next_retry_ms  = t_mono + WAKE_SETTLE_MS;
+            printf("[%llu] %s -> slot %u (%s) connected (flags=0x%02x); scheduling SetCurrentHost(%u) in %llums\n",
+                   (unsigned long long)t_log,
+                   is_bounce ? "Wake-catch(bounce)" : "Wake-catch",
+                   slot, r->slots[slot].name, flags, th, (unsigned long long)WAKE_SETTLE_MS);
+            fflush(stdout);
+        }
+    } else {
+        r->slots[slot].active = false;
+        if (g_retry[slot].pending && g_retry[slot].wait_settle) {
+            /* Transient link drop during wake settle BEFORE SetCurrentHost was sent;
+               do not confirm switch — keep wake-catch armed for the reconnect. */
+            g_retry[slot].pending        = false;
+            g_retry[slot].wait_settle    = false;
+            g_retry[slot].switch_on_wake = true;
+            printf("[%llu] Transient disconnect during wake settle: slot %u (%s, flags=0x%02x); keeping wake-catch armed\n",
+                   (unsigned long long)t_log, slot, r->slots[slot].name, flags);
+            fflush(stdout);
+        } else if (g_retry[slot].pending) {
+            uint64_t elapsed = (t_mono >= g_retry[slot].started_ms)
+                ? (t_mono - g_retry[slot].started_ms) : 0ULL;
+            printf("[%llu] Confirmed switch: slot %u (%s) disconnected (retries=%d, %llums, flags=0x%02x)\n",
+                   (unsigned long long)t_log, slot, r->slots[slot].name,
+                   g_retry[slot].attempt, (unsigned long long)elapsed, flags);
+            fflush(stdout);
+            g_retry[slot].pending        = false;
+            g_retry[slot].wait_settle    = false;
+            g_retry[slot].switch_on_wake = false;
+            if (!is_pointer_device(&r->slots[slot])) {
+                g_retry[slot].guard_armed_ms = t_mono;
+                g_retry[slot].guard_until_ms = t_mono + BOUNCE_GUARD_MS;
+            }
+        } else {
+            /* Not pending: preserve switch_on_wake if already armed (e.g. delayed idle
+               sleep disconnect arriving after retries timed out). */
+            g_retry[slot].wait_settle = false;
+        }
+    }
+}
+
+static void process_pending_retries(BoltReceiver *r, uint64_t now, uint64_t t_log) {
+    for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
+        if (!g_retry[s].pending) continue;
+        BoltDevice *d = &r->slots[s];
+        if (!d->present || !d->active || d->feat_1814 == 0) {
+            g_retry[s].pending     = false;
+            g_retry[s].wait_settle = false;
+            continue;
+        }
+        if (now >= g_retry[s].next_retry_ms) {
+            if (g_retry[s].wait_settle) {
+                g_retry[s].wait_settle   = false;
+                g_retry[s].attempt       = 0;
+                g_retry[s].started_ms    = now;
+                g_retry[s].next_retry_ms = now + (uint64_t)k_retry_delays_ms[0];
+                bool ok = SEND_SET_CURRENT_HOST(r, s, d->feat_1814, g_retry[s].target_host);
+                printf("[%llu] Wake-catch -> slot %u (%s) SetCurrentHost(%u): %s\n",
+                       (unsigned long long)t_log, s, d->name,
+                       g_retry[s].target_host, ok ? "sent" : "FAILED");
+                fflush(stdout);
+                continue;
+            }
+            SEND_SET_CURRENT_HOST(r, s, d->feat_1814, g_retry[s].target_host);
+            if (g_verbose) {
+                printf("[%llu] Retry #%d -> slot %u (%s) SetCurrentHost(%u)\n",
+                       (unsigned long long)t_log, g_retry[s].attempt + 1, s, d->name,
+                       g_retry[s].target_host);
+                fflush(stdout);
+            }
+            g_retry[s].attempt++;
+            if (g_retry[s].attempt >= NUM_RETRIES) {
+                g_retry[s].pending = false;
+                /* If a non-pointer (e.g. deep-sleeping keyboard) still didn't disconnect,
+                   arm wake-catch indefinitely (cancelled automatically when pointer returns). */
+                if (!is_pointer_device(d) && d->active) {
+                    g_retry[s].switch_on_wake = true;
+                    printf("[%llu] WARN: slot %u (%s) did not disconnect after %d retries (sleeping?); armed wake-catch\n",
+                           (unsigned long long)t_log, s, d->name, NUM_RETRIES);
+                    fflush(stdout);
+                }
+            } else {
+                g_retry[s].next_retry_ms = g_retry[s].started_ms + (uint64_t)k_retry_delays_ms[g_retry[s].attempt];
+            }
+        }
+    }
+}
+
+static bool slot_eligible_for_key_wake(const BoltReceiver *r, uint8_t s, uint64_t now, bool *out_is_bounce) {
+    const BoltDevice *d = &r->slots[s];
+    if (!d->present || d->feat_1814 == 0) return false;
+    if (g_retry[s].switch_on_wake) {
+        if (out_is_bounce) *out_is_bounce = false;
+        return true;
+    }
+    if (!g_retry[s].pending &&
+        g_retry[s].guard_until_ms != 0 &&
+        now < g_retry[s].guard_until_ms &&
+        now >= g_retry[s].guard_armed_ms + KEY_GUARD_DELAY_MS &&
+        pointer_is_away(r) &&
+        g_retry[s].bounce_count < MAX_BOUNCE_RETRIES) {
+        if (out_is_bounce) *out_is_bounce = true;
+        return true;
+    }
+    return false;
+}
+
+static void process_key_wake_fallback(BoltReceiver *r, uint64_t now, uint64_t t_log,
+                                      uint64_t *last_key_wake_ms, double k_idle) {
+    if (!elapsed_ms(now, *last_key_wake_ms, 500ULL)) return;
+    if (!(k_idle >= 0.0 && k_idle < 0.25)) return;
+
+    bool fired = false;
+    for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
+        bool is_bounce = false;
+        if (!slot_eligible_for_key_wake(r, s, now, &is_bounce)) continue;
+        BoltDevice *d = &r->slots[s];
+        uint8_t th = g_retry[s].target_host;
+        d->active = true;
+        g_retry[s].switch_on_wake = false;
+        g_retry[s].guard_armed_ms = 0;
+        g_retry[s].guard_until_ms = 0;
+        g_retry[s].pending        = true;
+        g_retry[s].wait_settle    = false;
+        g_retry[s].attempt        = 0;
+        if (is_bounce) g_retry[s].bounce_count++;
+        g_retry[s].started_ms     = now;
+        g_retry[s].next_retry_ms  = now + (uint64_t)k_retry_delays_ms[0];
+        bool ok = SEND_SET_CURRENT_HOST(r, s, d->feat_1814, th);
+        printf("[%llu] %s -> slot %u (%s) SetCurrentHost(%u): %s\n",
+               (unsigned long long)t_log,
+               is_bounce ? "Wake-catch(key/bounce)" : "Wake-catch(key)",
+               s, d->name, th, ok ? "sent" : "FAILED");
+        fflush(stdout);
+        fired = true;
+    }
+    if (fired) {
+        *last_key_wake_ms = now;
+    }
+}
 
 static void switch_devices(BoltReceiver *r, uint8_t target_host, uint8_t skip_slot, const char *reason) {
     if (!has_receiver(r)) return;
@@ -528,13 +745,17 @@ static void switch_devices(BoltReceiver *r, uint8_t target_host, uint8_t skip_sl
     for (int i = 0; i < count; i++) {
         BoltDevice *d = &r->slots[order[i]];
         d->active = true;
-        bool ok = send_set_current_host(r, d->slot, d->feat_1814, target_host);
+        bool ok = SEND_SET_CURRENT_HOST(r, d->slot, d->feat_1814, target_host);
         g_retry[d->slot].pending        = true;
         g_retry[d->slot].switch_on_wake = false;
+        g_retry[d->slot].wait_settle    = false;
         g_retry[d->slot].target_host    = target_host;
         g_retry[d->slot].attempt        = 0;
+        g_retry[d->slot].bounce_count   = 0;
         g_retry[d->slot].started_ms     = t_mono;
         g_retry[d->slot].next_retry_ms  = t_mono + (uint64_t)k_retry_delays_ms[0];
+        g_retry[d->slot].guard_armed_ms = 0;
+        g_retry[d->slot].guard_until_ms = 0;
         printf("[%llu] %s -> slot %u (%s, %s) SetCurrentHost(%u): %s\n",
                (unsigned long long)t_log, reason, d->slot, d->name,
                dev_type_str(d->dev_type), target_host, ok ? "sent" : "FAILED");
@@ -592,50 +813,7 @@ static void input_report_cb(void *ctx, IOReturn result, void *sender,
 
     /* 2. Bolt device connect/disconnect notification (HID++ 1.0 sub-id 0x41) */
     if (slot >= 1 && slot <= MAX_SLOTS && feat == 0x41) {
-        bool link_lost = (buf[4] & 0x40) != 0;
-        if (!link_lost) {
-            if (!r->slots[slot].present || r->slots[slot].feat_1814 == 0) {
-                g_rescan_mask |= (uint8_t)(1u << slot);
-            } else {
-                r->slots[slot].active = true;
-                bool is_pointer = (r->slots[slot].dev_type == 3 ||
-                                   r->slots[slot].dev_type == 4 ||
-                                   r->slots[slot].dev_type == 5);
-                if (is_pointer) {
-                    /* Pointer returned to this Mac — cancel any deferred wake-switch */
-                    for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
-                        g_retry[s].switch_on_wake = false;
-                    }
-                } else if (g_retry[slot].switch_on_wake) {
-                    /* Deep-sleeping keyboard just woke while pointer is on the other Mac! */
-                    uint64_t t_mono = mono_ms();
-                    uint64_t t_log  = now_ms();
-                    uint8_t th = g_retry[slot].target_host;
-                    g_retry[slot].switch_on_wake = false;
-                    g_retry[slot].pending        = true;
-                    g_retry[slot].attempt        = 0;
-                    g_retry[slot].started_ms     = t_mono;
-                    g_retry[slot].next_retry_ms  = t_mono + (uint64_t)k_retry_delays_ms[0];
-                    send_set_current_host(r, slot, r->slots[slot].feat_1814, th);
-                    printf("[%llu] Wake-catch -> slot %u (%s) SetCurrentHost(%u): sent\n",
-                           (unsigned long long)t_log, slot, r->slots[slot].name, th);
-                    fflush(stdout);
-                }
-            }
-        } else {
-            r->slots[slot].active = false;
-            if (g_retry[slot].pending) {
-                uint64_t t_mono = mono_ms();
-                uint64_t elapsed = (t_mono >= g_retry[slot].started_ms)
-                    ? (t_mono - g_retry[slot].started_ms) : 0ULL;
-                printf("[%llu] Confirmed switch: slot %u (%s) disconnected (retries=%d, %llums)\n",
-                       (unsigned long long)now_ms(), slot, r->slots[slot].name,
-                       g_retry[slot].attempt, (unsigned long long)elapsed);
-                fflush(stdout);
-            }
-            g_retry[slot].pending = false;
-            g_retry[slot].switch_on_wake = false;
-        }
+        handle_link_event(r, slot, buf[4], mono_ms(), now_ms());
         return;
     }
 
@@ -824,80 +1002,32 @@ static void tick_cb(CFRunLoopTimerRef timer, void *info) {
 
     /* Handle non-blocking wake retries for any device still connected after SetCurrentHost */
     uint64_t now = mono_ms();
-    for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
-        if (!g_retry[s].pending) continue;
-        BoltDevice *d = &r->slots[s];
-        if (!d->present || !d->active || d->feat_1814 == 0) {
-            g_retry[s].pending = false;
-            continue;
-        }
-        if (now >= g_retry[s].next_retry_ms) {
-            send_set_current_host(r, s, d->feat_1814, g_retry[s].target_host);
-            if (g_verbose) {
-                printf("[%llu] Retry #%d -> slot %u (%s) SetCurrentHost(%u)\n",
-                       (unsigned long long)now_ms(), g_retry[s].attempt + 1, s, d->name,
-                       g_retry[s].target_host);
-                fflush(stdout);
-            }
-            g_retry[s].attempt++;
-            if (g_retry[s].attempt >= NUM_RETRIES) {
-                g_retry[s].pending = false;
-                /* If a non-pointer (e.g. deep-sleeping keyboard) still didn't disconnect,
-                   arm wake-catch indefinitely (cancelled automatically when pointer returns). */
-                bool is_pointer = (d->dev_type == 3 || d->dev_type == 4 || d->dev_type == 5);
-                if (!is_pointer && d->active) {
-                    g_retry[s].switch_on_wake = true;
-                    printf("[%llu] WARN: slot %u (%s) did not disconnect after %d retries (sleeping?); armed wake-catch\n",
-                           (unsigned long long)now_ms(), s, d->name, NUM_RETRIES);
-                    fflush(stdout);
-                }
-            } else {
-                g_retry[s].next_retry_ms = g_retry[s].started_ms + (uint64_t)k_retry_delays_ms[g_retry[s].attempt];
-            }
-        }
-    }
+    uint64_t t_log_now = now_ms();
+    process_pending_retries(r, now, t_log_now);
 
     /* Key-activity fallbacks (handles keyboards that stayed radio-linked without
-       emitting 0x41 connect, or keyboards that were asleep at startup):
-       1. If switch_on_wake is armed and a key was just pressed on THIS Mac, kick
-          the now-awake keyboard over immediately.
+       emitting 0x41 connect, keyboards that bounced back after a spurious disconnect,
+       or keyboards that were asleep at startup):
+       1. If switch_on_wake or post-switch bounce guard is eligible and a key was
+          just pressed on THIS Mac, kick the now-awake keyboard over immediately.
        2. If we have zero known non-pointer slots and a key was just pressed,
           probe unknown slots so the keyboard is discovered immediately. */
     if (has_receiver(r)) {
-        bool any_wake_armed = false;
+        bool any_key_wake_eligible = false;
         bool has_non_pointer = false;
         for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
             BoltDevice *d = &r->slots[s];
-            if (g_retry[s].switch_on_wake && d->present && d->feat_1814 != 0) {
-                any_wake_armed = true;
+            if (slot_eligible_for_key_wake(r, s, now, NULL)) {
+                any_key_wake_eligible = true;
             }
-            if (d->present && d->feat_1814 != 0) {
-                bool is_ptr = (d->dev_type == 3 || d->dev_type == 4 || d->dev_type == 5);
-                if (!is_ptr) has_non_pointer = true;
+            if (d->present && d->feat_1814 != 0 && !is_pointer_device(d)) {
+                has_non_pointer = true;
             }
         }
-        if (any_wake_armed && elapsed_ms(now, g_last_key_wake_ms, 500ULL)) {
+        if (any_key_wake_eligible && elapsed_ms(now, g_last_key_wake_ms, 500ULL)) {
             CFTimeInterval k_idle = CGEventSourceSecondsSinceLastEventType(
                 kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
-            if (k_idle >= 0.0 && k_idle < 0.25) {
-                g_last_key_wake_ms = now;
-                uint64_t t_log = now_ms();
-                for (uint8_t s = 1; s <= MAX_SLOTS; s++) {
-                    BoltDevice *d = &r->slots[s];
-                    if (!g_retry[s].switch_on_wake || !d->present || d->feat_1814 == 0) continue;
-                    uint8_t th = g_retry[s].target_host;
-                    d->active = true;
-                    g_retry[s].switch_on_wake = false;
-                    g_retry[s].pending        = true;
-                    g_retry[s].attempt        = 0;
-                    g_retry[s].started_ms     = now;
-                    g_retry[s].next_retry_ms  = now + (uint64_t)k_retry_delays_ms[0];
-                    send_set_current_host(r, s, d->feat_1814, th);
-                    printf("[%llu] Wake-catch(key) -> slot %u (%s) SetCurrentHost(%u): sent\n",
-                           (unsigned long long)t_log, s, d->name, th);
-                    fflush(stdout);
-                }
-            }
+            process_key_wake_fallback(r, now, t_log_now, &g_last_key_wake_ms, k_idle);
         } else if (!has_non_pointer && elapsed_ms(now, g_last_missing_scan_ms, 5000ULL)) {
             CFTimeInterval k_idle = CGEventSourceSecondsSinceLastEventType(
                 kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
@@ -1412,6 +1542,7 @@ static bool daemonize_early(const char *log_path) {
     return true;
 }
 
+#ifndef BOLT_SWITCH_NO_MAIN
 int main(int argc, char **argv) {
     const char *options_action = NULL;
     bool has_cli_action = false;
@@ -1546,3 +1677,4 @@ int main(int argc, char **argv) {
     CFRunLoopRun();
     return 0;
 }
+#endif
