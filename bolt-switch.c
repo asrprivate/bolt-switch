@@ -1339,6 +1339,83 @@ static bool get_pid_argv(pid_t pid, char *buf, size_t buf_sz, char **out_argv, i
     return true;
 }
 
+static void get_lock_path(char *out, size_t out_sz) {
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s/.config", home);
+        mkdir(dir, 0755);
+        snprintf(out, out_sz, "%s/.config/bolt-switch.lock", home);
+    } else {
+        snprintf(out, out_sz, "/tmp/bolt-switch-%u.lock", (unsigned)getuid());
+    }
+}
+
+static pid_t read_pid_from_file(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    char pidbuf[32] = {0};
+    ssize_t n = pread(fd, pidbuf, sizeof(pidbuf) - 1, 0);
+    close(fd);
+    return (n > 0) ? (pid_t)atoi(pidbuf) : 0;
+}
+
+static int find_other_bolt_switch_pids(pid_t *out_pids, int max_pids) {
+    int count = 0;
+    pid_t self = getpid();
+
+    /* 1. Check persistent lockfile and legacy /tmp lockfile */
+    char lock_path[PATH_MAX], legacy_lock[128];
+    get_lock_path(lock_path, sizeof(lock_path));
+    snprintf(legacy_lock, sizeof(legacy_lock), "/tmp/bolt-switch-%u.lock", (unsigned)getuid());
+    const char *candidates[2] = {lock_path, legacy_lock};
+    for (int i = 0; i < 2 && count < max_pids; i++) {
+        pid_t p = read_pid_from_file(candidates[i]);
+        if (p > 1 && p != self && kill(p, 0) == 0) {
+            bool dup = false;
+            for (int j = 0; j < count; j++) {
+                if (out_pids[j] == p) { dup = true; break; }
+            }
+            if (!dup) out_pids[count++] = p;
+        }
+    }
+
+    /* 2. Fallback to pgrep -x bolt-switch (handles purged /tmp lockfiles or older builds) */
+    FILE *fp = popen("pgrep -x bolt-switch 2>/dev/null", "r");
+    if (fp) {
+        char line[64];
+        while (fgets(line, sizeof(line), fp) && count < max_pids) {
+            pid_t p = (pid_t)atoi(line);
+            if (p > 1 && p != self && kill(p, 0) == 0) {
+                bool dup = false;
+                for (int j = 0; j < count; j++) {
+                    if (out_pids[j] == p) { dup = true; break; }
+                }
+                if (!dup) out_pids[count++] = p;
+            }
+        }
+        pclose(fp);
+    }
+    return count;
+}
+
+static void stop_pid_gracefully(pid_t pid) {
+    if (pid <= 1 || kill(pid, 0) != 0) return;
+    kill(pid, SIGTERM);
+    for (int i = 0; i < 20; i++) {
+        if (kill(pid, 0) != 0) return;
+        usleep(100000);
+    }
+    if (kill(pid, 0) == 0) {
+        fprintf(stderr, "Process %d hung on SIGTERM; sending SIGKILL...\n", (int)pid);
+        kill(pid, SIGKILL);
+        for (int i = 0; i < 10; i++) {
+            if (kill(pid, 0) != 0) return;
+            usleep(50000);
+        }
+    }
+}
+
 static int self_upgrade(void) {
     const char *src_url = "https://raw.githubusercontent.com/asrprivate/bolt-switch/main/bolt-switch.c";
 
@@ -1429,44 +1506,61 @@ static int self_upgrade(void) {
         }
     }
 
-    char lock_path[128];
-    snprintf(lock_path, sizeof(lock_path), "/tmp/bolt-switch-%u.lock", (unsigned)getuid());
-    int lfd = open(lock_path, O_RDONLY);
-    pid_t old_pid = 0;
-    if (lfd >= 0) {
-        char pidbuf[32] = {0};
-        ssize_t n = pread(lfd, pidbuf, sizeof(pidbuf) - 1, 0);
-        if (n > 0) old_pid = (pid_t)atoi(pidbuf);
-        close(lfd);
+    pid_t running_pids[16];
+    int n_running = find_other_bolt_switch_pids(running_pids, 16);
+    if (n_running == 0) {
+        printf("No running bolt-switch daemon found to restart.\n");
+        return 0;
     }
 
-    if (old_pid > 1 && old_pid != getpid() && kill(old_pid, 0) == 0) {
-        char argbuf[8192];
-        char *saved_argv[64];
-        int saved_argc = 0;
-        bool has_args = get_pid_argv(old_pid, argbuf, sizeof(argbuf), saved_argv, 63, &saved_argc);
-        bool was_daemon = false;
-        if (has_args) {
-            for (int i = 1; i < saved_argc; i++) {
-                if (strcmp(saved_argv[i], "-d") == 0 || strcmp(saved_argv[i], "--daemon") == 0) {
-                    was_daemon = true;
-                    break;
-                }
-            }
+    /* Capture argv from the first running daemon/long-running instance before stopping it */
+    char argbuf[8192];
+    char *saved_argv[64];
+    int saved_argc = 0;
+    bool has_args = false;
+    pid_t primary_pid = 0;
+    for (int i = 0; i < n_running; i++) {
+        if (get_pid_argv(running_pids[i], argbuf, sizeof(argbuf), saved_argv, 62, &saved_argc)) {
+            has_args = true;
+            primary_pid = running_pids[i];
+            break;
         }
-        if (has_args && was_daemon) {
-            printf("Restarting running daemon (old pid %d)...\n", (int)old_pid);
-            kill(old_pid, SIGTERM);
-            for (int i = 0; i < 20; i++) {
-                if (kill(old_pid, 0) != 0) break;
-                usleep(100000);
-            }
-            saved_argv[0] = exe_path;
-            run_cmd(saved_argv);
-            return 0;
+    }
+
+    for (int i = 0; i < n_running; i++) {
+        printf("Stopping running bolt-switch (pid %d)...\n", (int)running_pids[i]);
+        stop_pid_gracefully(running_pids[i]);
+    }
+
+    if (!has_args) {
+        fprintf(stderr, "Could not inspect previous arguments; please restart %s manually.\n", exe_path);
+        return 1;
+    }
+
+    bool has_daemon_flag = false;
+    for (int i = 1; i < saved_argc; i++) {
+        if (strcmp(saved_argv[i], "-d") == 0 || strcmp(saved_argv[i], "--daemon") == 0) {
+            has_daemon_flag = true;
+            break;
         }
-        printf("Note: bolt-switch (pid %d) is still running; restart it to use the new binary.\n",
-               (int)old_pid);
+    }
+    if (!has_daemon_flag && saved_argc < 62) {
+        saved_argv[saved_argc++] = "-d";
+        saved_argv[saved_argc] = NULL;
+    }
+
+    saved_argv[0] = exe_path;
+    printf("Restarting bolt-switch (was pid %d):", (int)primary_pid);
+    for (int i = 0; i < saved_argc; i++) {
+        printf(" %s", saved_argv[i]);
+    }
+    printf("\n");
+    fflush(stdout);
+
+    int rc = run_cmd(saved_argv);
+    if (rc != 0) {
+        fprintf(stderr, "Failed to restart %s (exit code %d).\n", exe_path, rc);
+        return 1;
     }
     return 0;
 }
@@ -1485,8 +1579,8 @@ static void write_lock_pid(void) {
 }
 
 static bool acquire_instance_lock(void) {
-    char lock_path[128];
-    snprintf(lock_path, sizeof(lock_path), "/tmp/bolt-switch-%u.lock", (unsigned)getuid());
+    char lock_path[PATH_MAX];
+    get_lock_path(lock_path, sizeof(lock_path));
     int fd = open(lock_path, O_RDWR | O_CREAT, 0644);
     if (fd < 0) {
         perror("open lockfile");
